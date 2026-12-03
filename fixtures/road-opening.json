@@ -1,0 +1,22 @@
+{
+  "request_id": "road-open-0001",
+  "op": "opening",
+  "at": 0,
+  "expected_versions": {},
+  "source_id": "synthetic-road-initial-observer",
+  "receipt_id": "opening-survey-001",
+  "data": {
+    "observations": {
+      "angle": 0,
+      "stationary": true,
+      "held": true,
+      "sealed": false,
+      "road_empty": true,
+      "channel_empty": true,
+      "pins": {"left": "in", "right": "in"},
+      "barriers": {"left": "up", "right": "up"},
+      "gaps": {"left": 0, "right": 0},
+      "gap_limit": 5
+    }
+  }
+}

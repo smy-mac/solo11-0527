@@ -1,0 +1,9 @@
+{
+  "request_id": "road-entry-0001",
+  "op": "vehicle",
+  "at": 1,
+  "expected_versions": {"vehicle_occupancies/car-1": 0, "road_control/bridge": 2},
+  "source_id": "synthetic-west-observer",
+  "receipt_id": "west-entry-001",
+  "data": {"id": "car-1", "trip": 1, "section": "west", "direction": "forward", "action": "enter"}
+}

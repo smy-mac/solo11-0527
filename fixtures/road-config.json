@@ -1,0 +1,9 @@
+{
+  "request_id": "road-config-0001",
+  "op": "configure",
+  "at": 0,
+  "expected_versions": {"road_control/bridge": 1},
+  "source_id": "synthetic-road-supervisor",
+  "receipt_id": "section-survey-001",
+  "data": {"sections": ["west", "middle", "east"], "gap_limit": 5}
+}
