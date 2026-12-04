@@ -6,9 +6,9 @@ from fractions import Fraction
 LIMIT = 10**9
 SIDES = ('left', 'right')
 TABLES = ('opening', 'bridge_leaves', 'balance_tables', 'motion_segments',
-          'brake_receipts', 'motion_orders', 'mechanical_evidence', 'vessels',
-          'water_levels', 'navigation_passes', 'clearance', 'applications',
-          'road_sections', 'vehicle_occupancies', 'barrier_receipts',
+          'brake_receipts', 'motion_orders', 'mechanical_evidence', 'thermal_account',
+          'thermal_permits', 'vessels', 'water_levels', 'navigation_passes', 'clearance',
+          'applications', 'road_sections', 'vehicle_occupancies', 'barrier_receipts',
           'deck_lockings', 'road_control', 'pedestrians', 'gap_receipts',
           'incidents', 'interlocks')
 

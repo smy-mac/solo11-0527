@@ -244,6 +244,13 @@ def query(db, entity=None, seq=None, at=None):
                            query_restricted=bool(row.get('violation') or row.get('position_unknown') or any(p['code'] != 'OK' for p in current)),
                            window_expired='end' in row and row['end'] <= at)
             objects[label] = row
+        for (table, key), row in rows.items():
+            if table != 'thermal_permits':
+                continue
+            label = f'thermal_permits/{key}'
+            if entity is not None and entity not in (label, table):
+                continue
+            objects[label] = dict(row, view=mechanics.thermal_view(row, rows.get(('thermal_account', 'bridge'), {})))
         result = decision('OK', seq, at=at, clock=clock, queue=[a['id'] for a in applications if a['status'] == 'pending'])
         result['objects'] = objects
         if entity is not None and not objects:

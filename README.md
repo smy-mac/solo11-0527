@@ -40,9 +40,12 @@ rm -r "$scratch"
 
 | 入口 | 操作 | `data` 与状态 |
 |---|---|---|
-| register | `configure`（事实） | `low`（0）、`high`、`nodes`（`[角度,残余矩]` 列表）、`leaf_mass`、`counterweight`、`friction`、`brake`、`motors`（`up/down` 各含 `torque/power`）。 |
+| register | `configure`（事实） | `low`（0）、`high`、`nodes`（`[角度,残余矩]` 列表）、`leaf_mass`、`counterweight`、`friction`、`brake`、`motors`（`up/down` 各含 `torque/power`）。可选 `thermal` 设一个电机热账户，含累计驱动能量上限 `limit` 和已用额 `used`（J）。 |
 | execute | `order` | `id`, `target`。单一未完业务单。 |
 | execute | `plan`, `resume` | `id`, `segment`, `direction`（`up/down`）、`from`, `to`, `start`, `end`。核定依赖当前能力版本、跨账门槛、覆盖表节点上的最大驱动力和通航证据。 |
+| execute | `plan`, `resume`（热额启用后） | `id`, `deadline`, `candidates`（`key`, `from`, `to`, `start`, `end`, `direction`, `energy` 上界）。只签下一段：须从账上实际角度与实耗出发，证明按角度与时间接得上、逐段通过原有驱动与在下船保护、在截止前抵达目标的整程仍可完成；等待期间也保护在下船，停驻等候须中间角可保持。签发不预记能耗，候选的其余接法只作续办证明。 |
+| execute | `segment`（热额启用后） | 仅报告获准段，按实耗入账；超出已用额则拒绝。 |
+| execute | `inspect` | `id`。只读，返回当前获准报送的段、其上界及支撑余程（`reportable` 标志区分许可与证明）。亦随 `query` 的 `thermal_permits/单号` 投影可见。 |
 | execute | `segment`（事实） | 上述分段键加 `energy`，`at` 等于 `end`。实际分录及平均功率入账，当前停驻及制动待见证。 |
 | execute | `interrupt`（事实） | 分段及能耗字段加 `reason`。报已发生的故障或作废动作后的推进，保存实段、已耗能与最后观测，锁存新故障代次。 |
 | execute | `stop`, `brake`（事实） | `generation`, `angle`，可带当前单 `id`。`stop` 见证停驻，`brake` 另记实抱及能力核对。保持力不足时实抱回执保留，结果提示 `BRAKE_CAPACITY`。到目标且有合格保持可结单。 |
@@ -53,7 +56,9 @@ rm -r "$scratch"
 | execute | `install`（事实） | `generation`, `nodes`, `leaf_mass`, `counterweight`。发布新表并重新核对保持能力。旧计划的能力版本过期。 |
 | execute | `revise` | `id`, `target`。改未完余段目标并保存旧目标。 |
 
-残余矩按相邻节点精确插值。驱动需求为 `abs(R)+friction`，制动保持仅用 `abs(R)`。常见拒绝为 `DRIVE_TORQUE`、`MOTION_POWER`、`STALE_MOTION_PLAN`、`SEGMENT_DIRECTION`、`SEGMENT_OVERLAP`、`ANGLE_UNKNOWN`、`STALE_GENERATION` 和 `BRAKE_UNPROVEN`。
+残余矩按相邻节点精确插值。驱动需求为 `abs(R)+friction`，制动保持仅用 `abs(R)`。热账户跨机械单、停驻、抱闸、维修与换单持续，不清零，也不假定自然冷却。启用后普通 `plan`/`segment` 走热额路径；未启用热额的旧账仍按段办理。中断（`interrupt`）记录已发生实耗，超耗另存 `overrun` 且按段幂等。
+
+常见拒绝为 `DRIVE_TORQUE`、`MOTION_POWER`、`STALE_MOTION_PLAN`、`SEGMENT_DIRECTION`、`SEGMENT_OVERLAP`、`ANGLE_UNKNOWN`、`STALE_GENERATION`、`BRAKE_UNPROVEN`、`THERMAL_BUDGET`、`THERMAL_DEADLINE`、`THERMAL_HOLD`、`THERMAL_CANDIDATES_REQUIRED` 和 `THERMAL_PERMIT_REQUIRED`。
 
 ### 通航 `navigation`
 
