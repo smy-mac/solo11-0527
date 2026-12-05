@@ -91,6 +91,9 @@ def plan(s, d):
     peak = drive(s, sh)
     need(not m.get('stationary') or m.get('held'), 'BRAKE_UNPROVEN')
     leaf = s.require('bridge_leaves')
+    # Plan-time adjudication: for an active convoy this applies the selected
+    # attribution evidence standard and rechecks every still-possible member
+    # against its own original clearance threshold over this segment's range.
     parts = navigation.protect(s, sh['from'], sh['to'], sh['start'], sh['end'])
     s.put('motion_orders', o['id'], plan=dict(sh, leaf_version=leaf['version'], table=leaf['table'],
           torque=peak, clearance=parts, issued=s.at), status='active')
@@ -112,6 +115,9 @@ def record_segment(s, d, exceptional=False):
         h.movement(s)
         peak = drive(s, sh)
         need(not m.get('stationary') or m.get('held'), 'BRAKE_UNPROVEN')
+        # Actual segment report re-runs the convoy clearance/evidence gate at
+        # the reporting time; the stored plan and its clearance result do not
+        # substitute for this live adjudication.
         parts = navigation.protect(s, sh['from'], sh['to'], sh['start'], sh['end'])
         cap = fraction(leaf['motors'][sh['direction']]['power'])
         need(average <= cap, 'MOTION_POWER', demand=exact(average), capacity=exact(cap))

@@ -101,6 +101,7 @@ def enter(s, d):
     key = text(d['id'])
     p = s.require('navigation_passes', key)
     need(p['status'] == 'window' and p['start'] <= s.at < p['end'], 'WINDOW_INACTIVE')
+    need(not active_convoy(s), 'CONVOY_ACTIVE')
     need(not h.vessel(s), 'CHANNEL_OCCUPIED')
     road = s.get('road_control')
     need(road.get('channel_empty') is True and not road.get('channel_isolated'), 'CHANNEL_UNKNOWN')
@@ -134,6 +135,7 @@ def clear(s, d):
     key = text(d['id'])
     p = s.require('navigation_passes', key)
     need(p['status'] == 'inside', 'VESSEL_NOT_INSIDE')
+    need(not p.get('convoy_id'), 'CONVOY_EXIT_BY_OBSERVATION')
     need(choice(d['side'], DIRECTIONS) != p['direction'], 'WRONG_SIDE')
     s.put('navigation_passes', key, status='clear', cleared_at=s.at, restricted=False)
     control = s.get('road_control')
@@ -189,6 +191,11 @@ def refresh(s):
 
 
 def protect(s, a, b, start, end):
+    convoy = active_convoy(s)
+    if convoy is not None:
+        # Mechanics plan and actual segment report both re-enter here at their
+        # own processing time; the stored plan never replaces this recheck.
+        return convoy_protect(s, convoy, a, b, start, end)
     p = h.vessel(s)
     if not p:
         return []
@@ -228,7 +235,371 @@ def inventory(s, d):
     s.put('road_control', channel_empty=True, channel_conflict=False, channel_isolated=bool(p and p.get('violation')))
 
 
+def inventory(s, d):
+    r = s.require('road_control')
+    need(r.get('channel_conflict') or r.get('channel_empty') is not True, 'NO_POSITION_CONFLICT')
+    p = h.vessel(s)
+    need(d['inside'] == (p['id'] if p else None), 'INVENTORY_MISMATCH')
+    if p:
+        s.put('navigation_passes', p['id'], position_unknown=False)
+    s.put('road_control', channel_empty=True, channel_conflict=False, channel_isolated=bool(p and p.get('violation')))
+
+
+# ---------------------------------------------------------------------------
+# Same-direction small convoys.
+#
+# A convoy groups several stable vessels, each with its own version-pinned
+# window pass.  One named arrival receipt accepts the whole team: every member
+# is re-adjudicated against the actual stationary bridge angle over the
+# remainder of its window, under the same brake and road-closure gates as a
+# single entry.
+#
+# Exit evidence is a set of anonymous (candidate-set) observations.  A receipt
+# proves exactly one boat; the only admissible readings are injective
+# assignments of observations to distinct member vessels inside their
+# candidate sets.  The book never writes a hull number onto an anonymous
+# receipt: attribution is a derived matching conclusion, and only a named
+# supplement (itself a fact) may shrink a receipt's candidate range.
+#
+# The evidence standard selected for mechanical signing is ``attributed``:
+# a lowering motion is signed only when the whole evidence set admits one
+# unique assignment, so every exit is traceable to a member.  The weaker
+# group conclusion (the receipts as a set rule out members) is still computed
+# and exposed by queries, and the clearance floor always uses the conservative
+# set of members the evidence cannot rule out.
+# ---------------------------------------------------------------------------
+
+EVIDENCE_POLICY = 'attributed'
+
+
+def active_convoy(s):
+    return next((c for c in s.all('convoys') if c.get('status') == 'active'), None)
+
+
+def convoy_receipts(s, convoy_id):
+    return [r for r in s.all('exit_observations')
+            if r.get('convoy') == convoy_id and r.get('kind', 'receipt') == 'receipt']
+
+
+def _matching_saturates(member_ids, observations, excluded=None):
+    """Whether every observation can be assigned a distinct candidate member.
+
+    When ``excluded`` is given that member is held unused, which tests whether
+    a valid reading exists in which that boat is still under the bridge.
+    """
+    available = [m for m in member_ids if m != excluded]
+    match = {}  # member id -> observation index
+
+    def augment(oi, seen):
+        for member in observations[oi]['candidates']:
+            if member not in available or member in seen:
+                continue
+            seen.add(member)
+            if member not in match or augment(match[member], seen):
+                match[member] = oi
+                return True
+        return False
+
+    return all(augment(oi, set()) for oi in range(len(observations)))
+
+
+def enumerate_assignments(member_ids, observations, limit=2):
+    """Return up to ``limit`` injective assignments as {observation_id: member}."""
+    ordered = sorted(range(len(observations)),
+                     key=lambda i: len(observations[i]['candidates']))
+    found, assignment, used = [], {}, set()
+
+    def backtrack(k):
+        if len(found) >= limit:
+            return
+        if k == len(ordered):
+            found.append(dict(assignment))
+            return
+        oi = ordered[k]
+        obs = observations[oi]
+        for member in obs['candidates']:
+            if member not in member_ids or member in used:
+                continue
+            used.add(member)
+            assignment[obs['id']] = member
+            backtrack(k + 1)
+            del assignment[obs['id']]
+            used.discard(member)
+            if len(found) >= limit:
+                return
+
+    backtrack(0)
+    return found
+
+
+def convoy_analysis(s, convoy):
+    """Full evidence adjudication for one convoy (read-only)."""
+    member_ids = [m['vessel'] for m in convoy.get('members', [])]
+    observations = convoy_receipts(s, convoy['id'])
+    feasible = _matching_saturates(member_ids, observations) if observations else True
+    readings = enumerate_assignments(member_ids, observations, limit=2)
+    unique = len(readings) == 1
+    assignment = readings[0] if unique else {}
+    # A member is proven out only when no saturating reading leaves it unused.
+    proven_out = [m for m in member_ids
+                  if not _matching_saturates(member_ids, observations, excluded=m)]
+    possible_inside = [m for m in member_ids if m not in proven_out]
+    return {
+        'convoy': convoy['id'],
+        'member_ids': member_ids,
+        'observations': [
+            {'id': o['id'], 'side': o['side'], 'candidates': list(o['candidates']),
+             'candidate_history': [dict(h) for h in o.get('candidate_history', [])]}
+            for o in observations],
+        'feasible': feasible,
+        'assignment_count': len(readings) if len(readings) < 2 else '2+',
+        'unique_assignment': unique,
+        'assignment': dict(assignment),
+        'proven_out': proven_out,
+        'possible_inside': possible_inside,
+        'attribution_resolved': unique and len(assignment) == len(observations),
+        'unresolved_observations': [] if unique else [o['id'] for o in observations],
+        'policy': {
+            'group': {
+                'standard': 'whole-receipt-set exclusion',
+                'authorizes': True,
+                'references': [o['id'] for o in observations],
+                'attribution_blank': True,
+                'proven_out': proven_out,
+                'possible_inside': possible_inside,
+            },
+            'attributed': {
+                'standard': 'traceable single-vessel attribution',
+                'authorizes': unique,
+                'assignment': dict(assignment),
+                'missing': [] if unique else [o['id'] for o in observations],
+            },
+        },
+    }
+
+
+def _candidate_list(value, member_ids, *, shrink_from=None):
+    need(isinstance(value, list) and value, 'OBSERVATION_CANDIDATES_REQUIRED')
+    candidates, seen = [], set()
+    for raw in value:
+        member = text(raw)
+        need(member in member_ids, 'OBSERVATION_CANDIDATE_UNKNOWN', candidate=member)
+        need(member not in seen, 'OBSERVATION_CANDIDATE_DUPLICATE', candidate=member)
+        seen.add(member)
+        candidates.append(member)
+    if shrink_from is not None:
+        need(set(candidates) <= set(shrink_from), 'NARROW_NOT_SUBSET')
+        need(set(candidates) != set(shrink_from), 'NARROW_NOT_SHRINKED')
+    return candidates
+
+
+def convoy_enter(s, d):
+    cid = text(d['id'])
+    side = choice(d['side'], DIRECTIONS)
+    need(not s.get('convoys', cid), 'CONVOY_EXISTS')
+    active = active_convoy(s)
+    need(active is None, 'CONVOY_ALREADY_ACTIVE', convoy=active['id'] if active else None)
+    need(not h.vessel(s), 'CHANNEL_OCCUPIED')
+    road = s.get('road_control')
+    need(road.get('channel_empty') is True and not road.get('channel_isolated'), 'CHANNEL_UNKNOWN')
+    motion = h.stationary(s)
+    need(motion.get('held') is True, 'BRAKE_UNPROVEN')
+    h.closed_road(s)
+    raw_members = d['members']
+    need(isinstance(raw_members, list) and len(raw_members) >= 1, 'CONVOY_MEMBERS_REQUIRED')
+    pass_ids, seen_passes = [], set()
+    for raw in raw_members:
+        pid = text(raw)
+        need(pid not in seen_passes, 'CONVOY_MEMBER_DUPLICATE', pass_id=pid)
+        seen_passes.add(pid)
+        pass_ids.append(pid)
+    required_margin = fraction(s.require('clearance')['margin'])
+    members, entries = [], {}
+    for pid in pass_ids:
+        p = s.require('navigation_passes', pid)
+        need(p['status'] == 'window' and not p.get('convoy_id'),
+             'CONVOY_MEMBER_NOT_WINDOW', pass_id=pid, status=p["status"])
+        ship = s.require('vessels', p['vessel'])
+        need(ship['version'] == p['vessel_version'], 'VESSEL_VERSION_CHANGED')
+        need(p['direction'] == side and ship['direction'] == side, 'WRONG_SIDE', pass_id=pid)
+        need(p['start'] <= s.at < p['end'], 'WINDOW_INACTIVE', pass_id=pid)
+        # Same entry side, the actual witnessed bridge angle and the remainder
+        # of this member's own approved window: the convoy acceptance is one
+        # atomic re-adjudication, so any failure aborts the whole team.
+        parts = clearance(s, ship, motion['angle'], s.at, p['end'])
+        certify(parts)
+        entries[pid] = parts
+        members.append({
+            'pass': pid,
+            'vessel': ship['id'],
+            'vessel_version': ship['version'],
+            'window_angle': p['angle'],
+            'start': p['start'],
+            'end': p['end'],
+            'height': ship['height'],
+            'width': ship['width'],
+            'margin_required': exact(required_margin),
+            'state': 'inside',
+            'entered_at': s.at,
+        })
+    convoy = s.put('convoys', cid, status='active', direction=side, entry_side=side,
+                   members=members, observation_ids=[], adjudication=None, created_at=s.at)
+    for member in members:
+        s.put('navigation_passes', member['pass'], status='inside', convoy_id=cid,
+              entry=entries[member['pass']], entered_at=s.at)
+    return convoy
+
+
+def convoy_observe(s, d):
+    oid = text(d['id'])
+    cid = text(d['convoy'])
+    side = choice(d['side'], DIRECTIONS)
+    convoy = s.require('convoys', cid)
+    need(convoy.get('status') == 'active', 'CONVOY_NOT_ACTIVE', convoy=cid)
+    need(not s.get('exit_observations', oid), 'OBSERVATION_EXISTS', observation=oid)
+    need(side != convoy['entry_side'], 'OBSERVATION_WRONG_BANK', observation=oid)
+    member_ids = [m['vessel'] for m in convoy['members']]
+    candidates = _candidate_list(d['candidates'], member_ids)
+    receipts = convoy_receipts(s, cid)
+    prospective = [{'id': o['id'], 'candidates': o['candidates']} for o in receipts]
+    prospective.append({'id': oid, 'candidates': candidates})
+    need(_matching_saturates(member_ids, prospective), 'EXIT_EVIDENCE_UNMATCHABLE',
+         convoy=cid, member_ids=member_ids,
+         observations=[{'id': o['id'], 'candidates': o['candidates']} for o in prospective])
+    row = s.put('exit_observations', oid, kind='receipt', convoy=cid, side=side,
+                candidates=candidates, observed_at=s.at,
+                candidate_history=[{'candidates': list(candidates), 'at': s.at,
+                                     'kind': 'report'}])
+    s.put('convoys', cid, observation_ids=convoy.get('observation_ids', []) + [oid])
+    adjudicate_convoy(s, convoy)
+    return row
+
+
+def convoy_narrow(s, d):
+    supplement_id = text(d['id'])
+    target_id = text(d['observation'])
+    need(not s.get('exit_observations', supplement_id), 'SUPPLEMENT_EXISTS', supplement=supplement_id)
+    target = s.require('exit_observations', target_id)
+    need(target.get('kind', 'receipt') == 'receipt', 'NARROW_TARGET_NOT_RECEIPT', observation=target_id)
+    convoy = s.require('convoys', target['convoy'])
+    need(convoy.get('status') == 'active', 'CONVOY_NOT_ACTIVE', convoy=convoy['id'])
+    member_ids = [m['vessel'] for m in convoy['members']]
+    new_candidates = _candidate_list(d['candidates'], member_ids, shrink_from=target['candidates'])
+    receipts = convoy_receipts(s, convoy['id'])
+    prospective = [{'id': o['id'],
+                    'candidates': new_candidates if o['id'] == target_id else o['candidates']}
+                   for o in receipts]
+    need(_matching_saturates(member_ids, prospective), 'EXIT_EVIDENCE_UNMATCHABLE',
+         convoy=convoy['id'], member_ids=member_ids,
+         observations=[{'id': o['id'], 'candidates': o['candidates']} for o in prospective])
+    history = target.get('candidate_history', []) + [
+        {'candidates': list(new_candidates), 'at': s.at, 'kind': 'supplement',
+         'supplement': supplement_id}]
+    s.put('exit_observations', target_id, candidates=new_candidates, candidate_history=history,
+          last_supplement=supplement_id)
+    s.put('exit_observations', supplement_id, kind='supplement', convoy=convoy['id'],
+          target=target_id, side=target.get('side'), candidates=list(new_candidates), at=s.at)
+    adjudicate_convoy(s, convoy)
+    return s.get('exit_observations', supplement_id)
+
+
+def adjudicate_convoy(s, convoy):
+    """Derive traceable exit attribution from a unique full reading.
+
+    Only the uniquely determined assignment moves member passes to ``clear``;
+    ambiguous evidence leaves every member physically occupied in the ledger.
+    """
+    analysis = convoy_analysis(s, convoy)
+    if not analysis['unique_assignment']:
+        return analysis
+    assigned = analysis['assignment']  # observation id -> member vessel id
+    by_vessel = {vessel: obs_id for obs_id, vessel in assigned.items()}
+    updated = []
+    for member in convoy['members']:
+        member = dict(member)
+        obs_id = by_vessel.get(member['vessel'])
+        if obs_id and member.get('state') != 'out':
+            member.update(state='out', proven_by=obs_id, adjudicated_at=s.at)
+            s.put('navigation_passes', member['pass'], status='clear', cleared_at=s.at,
+                  convoy_attribution=obs_id, restricted=False)
+        updated.append(member)
+    all_out = all(m['state'] == 'out' for m in updated)
+    fields = {'members': updated, 'adjudication': dict(assigned)}
+    if all_out:
+        fields.update(status='closed', closed_at=s.at)
+        control = s.get('road_control')
+        if not control.get('channel_conflict'):
+            s.put('road_control', channel_empty=True, channel_isolated=False)
+    s.put('convoys', convoy['id'], **fields)
+    return analysis
+
+
+def _check_member_parts(parts, threshold):
+    for part in parts:
+        if part['code'] not in ('OK', 'CLEARANCE_LOW'):
+            raise Denied(part['code'], coverage=parts)
+        margin = fraction(part['margin'])
+        need(margin >= threshold, 'CLEARANCE_LOW', coverage=parts,
+             required=exact(threshold), margin=part['margin'])
+
+
+def protect_convoy_member(s, member, a, b, start, end):
+    ship = s.require('vessels', member['vessel'])
+    need(ship['version'] == member['vessel_version'], 'VESSEL_VERSION_CHANGED',
+         vessel=member['vessel'])
+    threshold = fraction(member['margin_required'])
+    current = assess(s, {'vessel': member['vessel']}, a, s.at, s.at + 1)
+    parts = assess(s, {'vessel': member['vessel']}, min(a, b), start, end)
+    if b < a:
+        # Lowering: the lowest angle of the move is the binding one.
+        _check_member_parts(current, threshold)
+        _check_member_parts(parts, threshold)
+    else:
+        for part in current + parts:
+            need(part['code'] in ('OK', 'CLEARANCE_LOW'), part['code'], coverage=parts)
+        initial = assess(s, {'vessel': member['vessel']}, a, start, start + 1)
+        for part in initial:
+            need(part['code'] in ('OK', 'CLEARANCE_LOW'), part['code'], coverage=initial)
+        baseline = fraction(initial[0]['margin'])
+        for part in parts:
+            need(part['code'] == 'OK' or fraction(part['margin']) >= baseline,
+                 'CLEARANCE_WORSENS', coverage=parts)
+        _check_member_parts(parts, threshold)
+    return parts
+
+
+def convoy_protect(s, convoy, a, b, start, end, policy=EVIDENCE_POLICY):
+    """Clearance gate shared by mechanics ``plan`` and ``segment`` reporting."""
+    analysis = convoy_analysis(s, convoy)
+    need(analysis['feasible'], 'EXIT_EVIDENCE_UNMATCHABLE', convoy=convoy['id'],
+         observations=analysis['observations'])
+    members_by_vessel = {m['vessel']: m for m in convoy['members']}
+    # Conservative physical floor: every boat the receipts cannot rule out is
+    # treated as still under the leaf, checked against its own approved
+    # threshold at the angles/range of this very motion.
+    checked = [members_by_vessel[vid] for vid in analysis['possible_inside']
+               if vid in members_by_vessel]
+    parts = []
+    for member in checked:
+        parts.extend(protect_convoy_member(s, member, a, b, start, end))
+    if policy == 'attributed':
+        need(analysis['attribution_resolved'], 'CONVOY_ATTRIBUTION_REQUIRED',
+             convoy=convoy['id'],
+             unresolved=analysis['unresolved_observations'],
+             observations=analysis['observations'],
+             policy=analysis['policy']['attributed'])
+    return parts
+
+
 REGISTER = {'configure': configure, 'vessel': register_vessel, 'water': water}
 EXECUTE = {'apply': apply, 'window': window, 'enter': enter, 'clear': clear, 'cancel': cancel,
-           'expire': expire, 'exceptional_enter': exceptional_enter, 'conflict': conflict, 'inventory': inventory}
-FACTS = {'enter', 'clear', 'exceptional_enter', 'conflict', 'inventory', *REGISTER}
+           'expire': expire, 'exceptional_enter': exceptional_enter, 'conflict': conflict, 'inventory': inventory,
+           'convoy_enter': convoy_enter, 'convoy': convoy_enter, 'convoy_arrival': convoy_enter,
+           'convoy_observe': convoy_observe, 'convoy_exit': convoy_observe,
+           'convoy_receipt': convoy_observe,
+           'convoy_narrow': convoy_narrow, 'convoy_supplement': convoy_narrow,
+           'convoy_attribute': convoy_narrow}
+FACTS = {'enter', 'clear', 'exceptional_enter', 'conflict', 'inventory', *REGISTER,
+         'convoy_enter', 'convoy', 'convoy_arrival',
+         'convoy_observe', 'convoy_exit', 'convoy_receipt',
+         'convoy_narrow', 'convoy_supplement', 'convoy_attribute'}

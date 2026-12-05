@@ -2,6 +2,21 @@
 from .model import SIDES, Denied, fraction, need
 
 
+def convoy_occupants(s):
+    """Vessel ids still occupying the channel under convoy evidence.
+
+    A live convoy tracks its members in ``convoys``; members adjudicated out by
+    the adopted exit receipts have their passes moved to ``clear``.  Without a
+    convoy the legacy single inside pass is the occupant.
+    """
+    from . import navigation
+    convoy = navigation.active_convoy(s)
+    if convoy is not None:
+        return [m['vessel'] for m in convoy.get('members', []) if m.get('state') == 'inside']
+    p = vessel(s)
+    return [p['vessel']] if p else []
+
+
 def vehicles(s):
     return [v for v in s.all('vehicle_occupancies') if v['status'] != 'clear']
 
@@ -54,8 +69,9 @@ def opening(s):
     r = s.require('road_control')
     generation = r['generation']
     need(m['angle'] == 0, 'NOT_SEATED')
-    need(not vessel(s) and r.get('channel_empty') is True and not r.get('channel_isolated'),
-         'CHANNEL_OCCUPIED_OR_UNKNOWN')
+    occupants = convoy_occupants(s)
+    need(not occupants and r.get('channel_empty') is True and not r.get('channel_isolated'),
+         'CHANNEL_OCCUPIED_OR_UNKNOWN', occupants=occupants)
     need(road_empty(s), 'ROAD_OCCUPIED_OR_UNKNOWN')
     need(not r.get('isolated') and not r.get('unlocking') and not r.get('tasks'), 'ROAD_TASK_PENDING')
     need(positions(s, 'deck_lockings', 'in', generation), 'PINS_NOT_IN')

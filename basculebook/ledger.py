@@ -37,7 +37,8 @@ def initialize(db):
             db.execute(f'CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, version INTEGER NOT NULL, '
                        'seq INTEGER NOT NULL REFERENCES events(seq), payload TEXT NOT NULL)')
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_vessel_inside ON navigation_passes("
-                   "json_extract(payload,'$.status')) WHERE json_extract(payload,'$.status')='inside'")
+                   "json_extract(payload,'$.status')) WHERE json_extract(payload,'$.status')='inside' "
+                   "AND json_extract(payload,'$.convoy_id') IS NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS single_vehicle_per_section ON vehicle_occupancies("
                    "json_extract(payload,'$.section')) WHERE json_extract(payload,'$.status')='section'")
         db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
@@ -107,6 +108,14 @@ def identity(system, request):
     op, d = request['op'], request['data']
     if op == 'opening':
         return dumps(['bridge', 'opening'])
+    convoy_kinds = {'convoy_enter': 'convoy_enter', 'convoy': 'convoy_enter',
+                    'convoy_arrival': 'convoy_enter',
+                    'convoy_observe': 'convoy_observe', 'convoy_exit': 'convoy_observe',
+                    'convoy_receipt': 'convoy_observe',
+                    'convoy_narrow': 'convoy_narrow', 'convoy_supplement': 'convoy_narrow',
+                    'convoy_attribute': 'convoy_narrow'}
+    if op in convoy_kinds:
+        return dumps(['bridge', system, convoy_kinds[op], d['id']])
     number = integer(d.get('action_no', 1), 1)
     kind = {'interrupt': 'segment', 'exceptional_enter': 'enter', 'exceptional_vehicle': 'vehicle',
             'exceptional_barrier': 'barrier'}.get(op, op)
@@ -243,6 +252,8 @@ def query(db, entity=None, seq=None, at=None):
                 row = dict(row, query_assessment=current,
                            query_restricted=bool(row.get('violation') or row.get('position_unknown') or any(p['code'] != 'OK' for p in current)),
                            window_expired='end' in row and row['end'] <= at)
+            elif table == 'convoys':
+                row = dict(row, analysis=navigation.convoy_analysis(s, row))
             objects[label] = row
         result = decision('OK', seq, at=at, clock=clock, queue=[a['id'] for a in applications if a['status'] == 'pending'])
         result['objects'] = objects

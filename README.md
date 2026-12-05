@@ -72,6 +72,18 @@ rm -r "$scratch"
 
 状态 `window` 表示已核未入，`inside` 表示实占，`clear` 表示实际清空，`cancelled/expired` 表示未入终止。在下船可附 `restricted`。常见拒绝为 `WATER_GAP`、`WATER_CONFLICT`、`CLEARANCE_LOW`、`CLEARANCE_WORSENS`、`WIDTH_OUTSIDE`、`WINDOW_INACTIVE`、`CHANNEL_OCCUPIED`、`WRONG_SIDE` 或 `CANNOT_CANCEL_PASS`。
 
+### 同向小编队 `navigation` 编队办理
+
+一次只办一个同向编队；成员各为已登记船舶的稳定身份（`vessels/<id>`）与版本钉住的 `window` 通行号（`navigation_passes/<申请号>`）。编队状态存于 `convoys/<编队号>`，出侧证据存于 `exit_observations/<观察号>`（补证为 `kind='supplement'` 行）。
+
+| 入口 | 操作 | `data` 与状态 |
+|---|---|---|
+| execute（事实） | `convoy_enter`（别名 `convoy`、`convoy_arrival`） | `id`（编队号）、`members`（各成员的窗口通行号列表）、`side`（入侧）。一笔具名实到回执原子接纳全队：先核无在办编队、无单船实占、`channel_empty` 且未隔离、停驻 `held` 与 `closed_road` 封路条件，再对每个成员用**实际桥角** `mechanical_evidence.angle` 在 `[at, 窗口 end]` 剩余区间重算净空并按其核定门槛 `margin` 认证。任一成员失败则全队不落账，原有窗口保持 `window`。成功后各成员通行号置 `inside` 并带 `convoy_id`（单船唯一 inside 索引对编队成员放行），编队置 `active`。 |
+| execute（事实） | `convoy_observe`（别名 `convoy_exit`、`convoy_receipt`） | `id`（唯一观察编号）、`convoy`、`side`（必须是入侧对岸）、`candidates`（可能对应的成员船舶 id 子集，非空、不重复）。一张回执只解释一条艇；每次提交都把它与全部已采纳回执一起做**单射匹配**（每条观察分配一个不同的候选成员），无解即拒 `EXIT_EVIDENCE_UNMATCHABLE`，已采纳回执不受影响。重复报送同一实绩走事实幂等，不增加出侧艘数。 |
+| execute（事实） | `convoy_narrow`（别名 `convoy_supplement`、`convoy_attribute`） | `id`（具名补证号）、`observation`（被缩小的旧观察号）、`candidates`（必须是旧候选的真子集）。缩小后同样与全部回执重算匹配；旧候选范围保留在观察行 `candidate_history` 中，查询不替匿名回执填写船号。 |
+
+证据口径：`navigation.convoy_analysis` 给出全量匹配结论——`proven_out` 为在所有合法读法中都被解释的成员（整组口径），`possible_inside` 为仍可能在桥下的成员，`unique_assignment/assignment` 为唯一读法下的逐张归属。机务签发采用**可追溯单船口径**（`navigation.EVIDENCE_POLICY='attributed'`）：`mechanics` 的 `plan` 与实段 `segment` 都经 `navigation.protect → convoy_protect`，先对 `possible_inside` 各艇按本次运动角度/时段和各自原有 `margin` 门槛做净空硬复核（降桥在最低角认证，不足即 `CLEARANCE_LOW`），再要求全部观察存在唯一归属，否则拒 `CONVOY_ATTRIBUTION_REQUIRED` 并在 `details.unresolved` 指出缺归属的观察。唯一读法成立时，被归属成员的通行号转 `clear` 并记录 `proven_by`；最后一名成员也被解释后编队置 `closed`。整组口径（`policy='group'`）的结论仍随 `query` 的 `convoys/<id>` 对象 `analysis.policy.group` 暴露，可供值班员对照，但不替代机务的归属要求。编队在办期间普通单船 `enter` 拒 `CONVOY_ACTIVE`，编队成员不得走旧 `clear`（拒 `CONVOY_EXIT_BY_OBSERVATION`）；无编队的账完全走原单船流程。道路开放 `road authorize`/抬栏前的 `handover.opening` 经 `handover.convoy_occupants` 核到编队中仍未被证据排除的成员，最后一条艇的对岸出侧回执采纳前，开放授权以 `CHANNEL_OCCUPIED_OR_UNKNOWN`（`details.occupants` 列出剩余成员）被拒。验收见 `tests/test_convoy_clearance.py`。
+
 ### 道路 `road`
 
 | 入口 | 操作 | `data` 与状态 |

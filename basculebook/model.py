@@ -8,6 +8,7 @@ SIDES = ('left', 'right')
 TABLES = ('opening', 'bridge_leaves', 'balance_tables', 'motion_segments',
           'brake_receipts', 'motion_orders', 'mechanical_evidence', 'vessels',
           'water_levels', 'navigation_passes', 'clearance', 'applications',
+          'convoys', 'exit_observations',
           'road_sections', 'vehicle_occupancies', 'barrier_receipts',
           'deck_lockings', 'road_control', 'pedestrians', 'gap_receipts',
           'incidents', 'interlocks')
