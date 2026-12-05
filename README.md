@@ -50,10 +50,11 @@ rm -r "$scratch"
 | execute | `locate`（事实） | `generation`, `angle`。当前故障本代定位，待维修和本代实抱后恢复。 |
 | execute | `conflict`（事实） | `generation`, `reason`。当前角转未知，保留最后角和异议。 |
 | execute | `maintenance` | `generation`。依据静止可信保持或闭合双销开启维护，限制新进。 |
-| execute | `install`（事实） | `generation`, `nodes`, `leaf_mass`, `counterweight`。发布新表并重新核对保持能力。旧计划的能力版本过期。 |
+| execute | `install`（事实） | `generation`, `nodes`, `leaf_mass`, `counterweight`。发布新表为候选（`balance_tables` 记 `status=candidate`，活动表保持 `active`），保留旧表与全部已入账分段，并按新表给出当前停驻角的保持预览。候选未核定前 `bridge_leaves.candidate` 指向新表、`takeover.status=pending`，旧计划的能力版本过期。 |
+| execute | `plan`, `resume` | `id`, `segment`, `direction`（`up/down`）、`from`, `to`, `start`, `end`。存在候选表时先就本单下一段的实际起止角与方向做接管核定：内部校准节点上的驱动峰值（对应方向电机力矩）与当前停驻角的制动保持必须同时通过；通过后候选转 `active`、旧表转 `superseded`，计划显式引用 `table` 与 `table_version`。驱动越限为 `TAKEOVER_DRIVE_TORQUE`，保持不足为 `TAKEOVER_HOLDING`，需求值与能力值随拒绝结果留存，运动单不推进。 |
 | execute | `revise` | `id`, `target`。改未完余段目标并保存旧目标。 |
 
-残余矩按相邻节点精确插值。驱动需求为 `abs(R)+friction`，制动保持仅用 `abs(R)`。常见拒绝为 `DRIVE_TORQUE`、`MOTION_POWER`、`STALE_MOTION_PLAN`、`SEGMENT_DIRECTION`、`SEGMENT_OVERLAP`、`ANGLE_UNKNOWN`、`STALE_GENERATION` 和 `BRAKE_UNPROVEN`。
+残余矩按相邻节点精确插值。驱动需求为 `abs(R)+friction`，制动保持仅用 `abs(R)`。接管只从下一段开始，已入账分段及其 `table`/`table_version` 永不重算；分段实绩按签发计划的表版本复算扭矩与平均功率，运动单累计能耗跨换表连续。常见拒绝为 `DRIVE_TORQUE`、`MOTION_POWER`、`STALE_MOTION_PLAN`、`TAKEOVER_DRIVE_TORQUE`、`TAKEOVER_HOLDING`、`SEGMENT_DIRECTION`、`SEGMENT_OVERLAP`、`ANGLE_UNKNOWN`、`STALE_GENERATION` 和 `BRAKE_UNPROVEN`。
 
 ### 通航 `navigation`
 

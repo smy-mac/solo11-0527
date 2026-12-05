@@ -196,7 +196,7 @@ def mechanical_fault(f):
     # An old kernel authorization cannot be used after installation.
     f.send('mechanical', 'segment', at=20, code='STALE_MOTION_PLAN', energy=2000, **sh)
     f.at = 10
-    f.send('mechanical', 'resume', code='DRIVE_TORQUE', **sh)
+    f.send('mechanical', 'resume', code='TAKEOVER_DRIVE_TORQUE', **sh)
     f.send('mechanical', 'repair', generation=1, action_no=2, brake=1500,
            motors=dict.fromkeys(('up', 'down'), dict(torque=1700, power=200)))
     f.send('mechanical', 'brake', generation=1, angle=20000, action_no=2)

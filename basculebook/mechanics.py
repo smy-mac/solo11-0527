@@ -15,7 +15,8 @@ def configure(s, d):
     table = nodes(d['nodes'])
     if low != 0 or not low < high or table[0][0] > low or table[-1][0] < high:
         raise ValueError('table must cover the stops including closed angle 0')
-    s.put('balance_tables', '1', nodes=table, counterweight=exact(quantity(d['counterweight'], positive=True)),
+    s.put('balance_tables', '1', nodes=table, status='active',
+          counterweight=exact(quantity(d['counterweight'], positive=True)),
           leaf_mass=exact(quantity(d['leaf_mass'], positive=True)))
     s.put('bridge_leaves', low=low, high=high, closed=0, motors=motors(d['motors']),
           friction=exact(quantity(d['friction'])), brake=exact(quantity(d['brake'], positive=True)), table='1')
@@ -26,12 +27,17 @@ def configure(s, d):
             s.put('mechanical_evidence', held=False)
 
 
-def holding(s, position):
+def table_points(s, table):
+    return s.require('balance_tables', table)['nodes']
+
+
+def holding(s, position, table=None):
     leaf = s.require('bridge_leaves')
-    points = s.require('balance_tables', leaf['table'])['nodes']
+    points = table_points(s, table or leaf['table'])
     required = abs(interpolate(points, position))
     capacity = fraction(leaf['brake'])
-    return required <= capacity, {'demand': exact(required), 'capacity': exact(capacity), 'table': leaf['table']}
+    return required <= capacity, {'demand': exact(required), 'capacity': exact(capacity),
+                                  'table': table or leaf['table']}
 
 
 def order(s, d):
@@ -71,15 +77,44 @@ def shape(s, m, o, d, last=False):
     return {'from': a, 'to': b, 'start': start, 'end': end, 'segment': number, 'direction': direction}
 
 
-def drive(s, sh):
+def drive_demand(s, sh, table):
     leaf = s.require('bridge_leaves')
     a, b = sorted((sh['from'], sh['to']))
-    points = s.require('balance_tables', leaf['table'])['nodes']
+    points = table_points(s, table)
     angles = [a, b] + [p for p, _ in points if a < p < b]
     peak = max(abs(interpolate(points, p)) for p in angles) + fraction(leaf['friction'])
     limit = fraction(leaf['motors'][sh['direction']]['torque'])
+    return peak, limit
+
+
+def drive(s, sh, table=None):
+    table = table or s.require('bridge_leaves')['table']
+    peak, limit = drive_demand(s, sh, table)
     need(peak <= limit, 'DRIVE_TORQUE', demand=exact(peak), capacity=exact(limit))
-    return exact(peak)
+    return exact(peak), {'demand': exact(peak), 'capacity': exact(limit), 'table': table}
+
+
+def takeover(s, leaf, sh):
+    """Adjudicate a candidate balance table against the next segment of an unfinished order.
+
+    Both the directional drive demand over the internal calibration nodes and the brake
+    holding capacity at the current parked angle must be proven on the candidate table.
+    The two failures stay distinguishable and carry their demand/capacity values.
+    """
+    candidate = leaf['candidate']
+    drive_peak, drive_limit = drive_demand(s, sh, candidate)
+    hold_ok, hold_check = holding(s, sh['angle'], candidate)
+    check = {'status': 'verified', 'candidate': candidate, 'active': leaf['table'],
+             'order': sh['order'], 'segment': sh['segment'], 'direction': sh['direction'],
+             'from': sh['from'], 'to': sh['to'], 'angle': sh['angle'],
+             'drive': {'ok': drive_peak <= drive_limit, 'demand': exact(drive_peak),
+                       'capacity': exact(drive_limit), 'table': candidate},
+             'holding': {'ok': hold_ok, **hold_check}}
+    if drive_peak > drive_limit:
+        raise Denied('TAKEOVER_DRIVE_TORQUE', takeover=check)
+    if not hold_ok:
+        raise Denied('TAKEOVER_HOLDING', takeover=check)
+    return check
 
 
 def plan(s, d):
@@ -88,12 +123,20 @@ def plan(s, d):
     sh = shape(s, m, o, d)
     need(sh['start'] >= s.at, 'SEGMENT_IN_PAST')
     h.movement(s)
-    peak = drive(s, sh)
-    need(not m.get('stationary') or m.get('held'), 'BRAKE_UNPROVEN')
     leaf = s.require('bridge_leaves')
+    if leaf.get('candidate'):
+        adjudication = takeover(s, leaf, dict(sh, angle=m['angle'], order=o['id']))
+        candidate = leaf['candidate']
+        s.put('balance_tables', leaf['table'], status='superseded', replaced_by=candidate)
+        row = s.put('balance_tables', candidate, status='active')
+        leaf = s.put('bridge_leaves', table=candidate, candidate=None,
+                     takeover=dict(adjudication, table_version=row['version'], order=o['id']))
+    peak, _ = drive(s, sh)
+    need(not m.get('stationary') or m.get('held'), 'BRAKE_UNPROVEN')
+    table_row = s.require('balance_tables', leaf['table'])
     parts = navigation.protect(s, sh['from'], sh['to'], sh['start'], sh['end'])
     s.put('motion_orders', o['id'], plan=dict(sh, leaf_version=leaf['version'], table=leaf['table'],
-          torque=peak, clearance=parts, issued=s.at), status='active')
+          table_version=table_row['version'], torque=peak, clearance=parts, issued=s.at), status='active')
 
 
 def record_segment(s, d, exceptional=False):
@@ -110,7 +153,7 @@ def record_segment(s, d, exceptional=False):
         need(p and p['leaf_version'] == leaf['version'], 'STALE_MOTION_PLAN')
         need(all(p[key] == value for key, value in sh.items()), 'SEGMENT_PLAN_MISMATCH')
         h.movement(s)
-        peak = drive(s, sh)
+        peak, _ = drive(s, sh)
         need(not m.get('stationary') or m.get('held'), 'BRAKE_UNPROVEN')
         parts = navigation.protect(s, sh['from'], sh['to'], sh['start'], sh['end'])
         cap = fraction(leaf['motors'][sh['direction']]['power'])
@@ -122,7 +165,9 @@ def record_segment(s, d, exceptional=False):
     if exceptional:
         s.put('incidents', f'mechanical:{s.seq}', object=o['id'], reason=text(d['reason']), violation=violation)
     s.put('motion_segments', f"{o['id']}:{sh['segment']}", **sh, order=o['id'], energy=exact(energy),
-          average_power=exact(average), torque=peak, table=leaf['table'], leaf_version=leaf['version'],
+          average_power=exact(average), torque=peak, table=leaf['table'],
+          table_version=s.get('balance_tables', leaf['table']).get('version'),
+          leaf_version=leaf['version'],
           clearance=parts, interrupted=exceptional, violation=violation)
     s.put('motion_orders', o['id'], next_segment=sh['segment'] + 1, plan=None,
           status='fault' if exceptional else 'active')
@@ -204,11 +249,19 @@ def install(s, d):
     points = nodes(d['nodes'])
     if points[0][0] > leaf['low'] or points[-1][0] < leaf['high']:
         raise ValueError('table must cover stops')
-    key = str(int(leaf['table']) + 1)
-    s.put('balance_tables', key, nodes=points, replaces=leaf['table'],
+    # Every calibration release gets a durable key; an unreviewed candidate is retired,
+    # while the active table and every booked segment keep referencing their own table.
+    key = str(max(int(entity) for (table, entity) in s.rows if table == 'balance_tables') + 1)
+    if leaf.get('candidate'):
+        s.put('balance_tables', leaf['candidate'], status='superseded', replaced_by=key)
+    s.put('balance_tables', key, nodes=points, status='candidate', replaces=leaf['table'],
           counterweight=exact(quantity(d['counterweight'], positive=True)),
           leaf_mass=exact(quantity(d['leaf_mass'], positive=True)))
-    s.put('bridge_leaves', table=key)
+    preview = None
+    if m.get('angle') is not None:
+        _, preview = holding(s, m['angle'], key)
+    s.put('bridge_leaves', candidate=key,
+          takeover={'status': 'pending', 'candidate': key, 'holding_preview': preview})
     allowed, check = holding(s, m['angle'])
     s.put('mechanical_evidence', maintenance=False, held=bool(m.get('held') and allowed), hold_check=check)
 
