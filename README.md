@@ -1,6 +1,6 @@
 # 可动桥桥叶平衡、通航启闭与路面交接簿
 
-单桥单叶的离线合成台账。SQLite 模式版本为 **1**，运行环境为 Python 3.11+。所有判据和见证均为虚构。本库只裁定台账并登记合成实绩。
+单桥单叶的离线合成台账。SQLite 模式版本为 **2**（v1 库在 `init` 时自动补建限时查验两表），运行环境为 Python 3.11+。所有判据和见证均为虚构。本库只裁定台账并登记合成实绩。
 
 ## 从空库运行
 
@@ -85,9 +85,17 @@ rm -r "$scratch"
 | execute | `unlock` | 空对象。核验清桥后产生新桥面代次。 |
 | execute | `pin`（事实） | `side`, `position`（`in/out`）、`generation`。双销分开登记。 |
 | execute | `gap`（事实） | `side`, `gap`, `generation`。同代同侧复测用新 `action_no`。 |
-| execute | `authorize` | 空对象。分别检验左右桥缝与销位，并核验机务、通航及清桥。 |
-| execute | `raise` | 空对象。派发双侧抬栏待办。双侧本期合法实到位才开放。 |
+| execute | `inspect` | 本地合成的一轮限时查验。`generation`, 半开时段 `start`/`end`（秒）、至多 8 个 `scenarios`（每项含 `id`、左右带符号 `gaps`，有标签检查时必填 `label`，允许左右相关）和至多 4 个 `checks`（`kind=label` 或 `kind=side`，侧检查带 `side`，各给 `seconds`）。一轮最多一次，每代至多一个未失效轮次。 |
+| execute | `inspection_receipt`（事实） | `generation`, 检查 `id`, `reading`（标签检查为字符串，侧检查为带符号 mm）。只接受本轮派出、未做过且已到可完成时刻（前序回执时刻与开查时刻的较大者加 `seconds`，且早于 `end`）的检查；读数须与某一原有情形相容。侧检查同时作为该侧实缝见证入账。同一事实身份重送取回原结果，载荷冲突为 `FACT_CONFLICT`。 |
+| execute | `authorize` | 空对象。缝差门槛接受当前代两侧合格实缝，或一轮限时查验在剩余情形全部不超过 `gap_limit` 时给出的结论；另检验销位、机务、通航及清桥。见证窗口在授权时必须仍有效。 |
+| execute | `raise` | 空对象。派发双侧抬栏待办。双侧本期合法实到位才开放；每次实抬都复核见证时效，窗口到期或超限见证会撤掉授权与剩余待办。 |
 | execute | `conflict`（事实） | 车辆 `id`, `reason`。锁存位置未知并封控。 |
 | execute | `inventory`（事实） | `vehicles`, `pedestrians`（完整在桥清单），有矛盾时用 `positions` 对象见证相关车辆最后实段。 |
 
 道路代次和栏杆周期见 `road_control/bridge`。常见拒绝为 `VEHICLE_SEQUENCE`、`SECTION_OCCUPIED`、`ROAD_CLOSED`、`ROAD_OCCUPIED_OR_UNKNOWN`、`PINS_NOT_IN`、`PINS_NOT_OUT`、`GAP_UNPROVEN`、`ROAD_TASK_PENDING` 和 `STALE_BARRIER_CYCLE`。`VERSION_CONFLICT`、`TIME_REGRESSION`、`REQUEST_CONFLICT`、`FACT_CONFLICT`、`RECEIPT_REUSED` 为共用并发、时序和去重结果。
+
+#### 限时查验轮次
+
+未启用限时查验时，缝差仍按当前代左右两侧实报（`gap`）办理。启用后，`inspection_rounds/<代次>` 的查询投影给出可执行的检查次序：`plan.candidates` 按默认策略 `max_scenarios_then_earliest` 排序——先最大化本轮内能在失效前授权的工况数，再取最早授权时刻；`next_check` 为首项检查，`scenario_outcomes` 说明选中安排在各读数下最早何时能授权或仍须封路。每收到一份具名回执即按检查读数表重新推算后续分支，更换耗时或读数表后分支随之改变。
+
+投影字段 `remaining` 是与全部已收回执相容的原有情形，`completed` 列出实际完成的检查，`feasible_checks` 只含现在派单仍能在 `end` 前完成、且读数还能区分剩余情形的检查。`effective_status` 取值：`active`（仍可查）、`certifiable`（剩余情形左右绝对缝差均不超限，可授权）、`no_feasible_check`（找不到一项仍来得及的有效检查）、`expired`（查询时点已到窗口末端）、`exhausted`（读数已排除全部原有情形）、`failed`（超限实报或窗口内到期）。后四种都不能作为本轮开路依据，普通入桥继续拒绝。授权后收到任一超限 `gap` 见证会把轮次置为 `failed`、撤掉授权和剩余抬栏待办；重开账簿重送旧回执只取回原结果，不能恢复授权。

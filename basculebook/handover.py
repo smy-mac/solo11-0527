@@ -1,5 +1,5 @@
 """Interlocks computed from actual positions and their current evidence."""
-from .model import SIDES, Denied, fraction, need
+from .model import SIDES, Denied, dumps, fraction, need
 
 
 def vehicles(s):
@@ -49,6 +49,99 @@ def stationary(s):
     return m
 
 
+def _read(value):
+    if isinstance(value, dict):
+        return fraction(value)
+    return value
+
+
+def compatible_scenarios(round_row, check, reading):
+    """Original scenarios still compatible with one named check's reading."""
+    wanted = _read(reading)
+    side = check.get('side')
+    result = []
+    for scenario in round_row['scenarios']:
+        actual = _read(scenario['gaps'][side]) if side else scenario['label']
+        if actual == wanted:
+            result.append(scenario['id'])
+    return result
+
+
+def round_state(s, round_row):
+    """Current adjudication of a time-boxed inspection round at the query clock."""
+    limit = fraction(s.require('road_control')['gap_limit'])
+    receipts = sorted(s.all('inspection_receipts'), key=lambda x: (x['completed_at'], x['seq']))
+    receipts = [x for x in receipts if x['round'] == round_row['id']]
+    remaining = [x['id'] for x in round_row['scenarios']]
+    completed = []
+    for receipt in receipts:
+        completed.append({'check': receipt['check'], 'reading': receipt['reading'],
+                          'completed_at': receipt['completed_at'], 'at': receipt['at']})
+        check = next(x for x in round_row['checks'] if x['id'] == receipt['check'])
+        remaining = [x for x in remaining
+                     if x in compatible_scenarios(round_row, check, receipt['reading'])]
+    scenarios = {x['id']: x for x in round_row['scenarios']}
+    within = bool(remaining) and all(abs(fraction(scenarios[sid]['gaps'][side])) <= limit
+                                     for sid in remaining for side in SIDES)
+    now = s.at
+    start, end = round_row['start'], round_row['end']
+    dispatch_base = max([start] + [x['completed_at'] for x in receipts])
+    used = {x['check'] for x in receipts}
+    scenario_by_id = {x['id']: x for x in round_row['scenarios']}
+    feasible = []
+    for check in round_row['checks']:
+        if check['id'] in used:
+            continue
+        if max(now, dispatch_base) + integer_duration(check) >= end:
+            continue
+        # A check is only actionable if a possible reading would still split the remaining
+        # scenarios; a single surviving reading cannot change the adjudication.
+        readings = set()
+        for sid in remaining:
+            scenario = scenario_by_id[sid]
+            value = scenario['gaps'][check['side']] if check.get('side') else scenario['label']
+            readings.add(dumps(value))
+        if len(readings) > 1:
+            feasible.append(check['id'])
+    if round_row.get('status') == 'failed':
+        effective = 'failed'
+    elif now >= end:
+        effective = 'expired'
+    elif not remaining:
+        effective = 'exhausted'
+    elif within:
+        effective = 'certifiable'
+    elif not feasible:
+        effective = 'no_feasible_check'
+    else:
+        effective = 'active'
+    return {'id': round_row['id'], 'generation': round_row['generation'], 'start': start, 'end': end,
+            'status': round_row.get('status', 'active'), 'effective_status': effective,
+            'remaining': remaining, 'completed': completed, 'feasible_checks': feasible,
+            'certifiable': effective == 'certifiable',
+            'all_within_limit': within and bool(remaining)}
+
+
+def integer_duration(check):
+    return int(check['seconds'])
+
+
+def gap_gate(s, generation):
+    """Gap evidence: actual side receipts, or a certifiable inspection round conclusion."""
+    r = s.require('road_control')
+    limit = fraction(r['gap_limit'])
+    receipts = {side: s.get('gap_receipts', f'{generation}:{side}') for side in SIDES}
+    if all(receipts[side] and abs(fraction(receipts[side]['gap'])) <= limit for side in SIDES):
+        return
+    for round_row in s.all('inspection_rounds'):
+        if round_row['generation'] != generation:
+            continue
+        state = round_state(s, round_row)
+        if state['certifiable']:
+            return
+    need(False, 'GAP_UNPROVEN')
+
+
 def opening(s):
     m = stationary(s)
     r = s.require('road_control')
@@ -60,9 +153,7 @@ def opening(s):
     need(not r.get('isolated') and not r.get('unlocking') and not r.get('tasks'), 'ROAD_TASK_PENDING')
     need(positions(s, 'deck_lockings', 'in', generation), 'PINS_NOT_IN')
     need('gap_limit' in r, 'GAP_LIMIT_UNKNOWN')
-    for side in SIDES:
-        gap = s.get('gap_receipts', f'{generation}:{side}')
-        need(gap and abs(fraction(gap['gap'])) <= fraction(r['gap_limit']), 'GAP_UNPROVEN', side=side)
+    gap_gate(s, generation)
 
 
 def reason(rule, s):

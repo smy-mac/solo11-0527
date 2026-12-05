@@ -10,7 +10,7 @@ TABLES = ('opening', 'bridge_leaves', 'balance_tables', 'motion_segments',
           'water_levels', 'navigation_passes', 'clearance', 'applications',
           'road_sections', 'vehicle_occupancies', 'barrier_receipts',
           'deck_lockings', 'road_control', 'pedestrians', 'gap_receipts',
-          'incidents', 'interlocks')
+          'inspection_rounds', 'inspection_receipts', 'incidents', 'interlocks')
 
 
 class Denied(Exception):

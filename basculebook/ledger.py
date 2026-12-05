@@ -7,7 +7,7 @@ from . import handover, mechanics, navigation, road
 from .model import TABLES, Denied, State, dispute, dumps, integer, need, open_book, text
 
 SYSTEMS = {'mechanical': mechanics, 'navigation': navigation, 'road': road}
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def connect(path):
@@ -21,7 +21,7 @@ def initialize(db):
     version = db.execute('PRAGMA user_version').fetchone()[0]
     if version == SCHEMA_VERSION:
         return
-    if version != 0:
+    if version != 0 and version != 1:
         raise ValueError(f'unsupported schema version {version}')
     db.execute('BEGIN IMMEDIATE')
     try:
@@ -243,6 +243,14 @@ def query(db, entity=None, seq=None, at=None):
                 row = dict(row, query_assessment=current,
                            query_restricted=bool(row.get('violation') or row.get('position_unknown') or any(p['code'] != 'OK' for p in current)),
                            window_expired='end' in row and row['end'] <= at)
+            elif table == 'inspection_rounds':
+                row = dict(row, **road.project_round(s, row))
+            elif table == 'road_control' and row.get('opening_authorized'):
+                # Witness windows can lapse purely on the clock; project the withdrawal without
+                # writing it, mirroring navigation window expiry.
+                if handover.reason(handover.opening, s):
+                    row = dict(row, opening_authorized=False, raise_tasks=[],
+                               effective_opening_authorized=False, sealed=True)
             objects[label] = row
         result = decision('OK', seq, at=at, clock=clock, queue=[a['id'] for a in applications if a['status'] == 'pending'])
         result['objects'] = objects

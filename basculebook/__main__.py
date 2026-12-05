@@ -5,7 +5,7 @@ from contextlib import closing
 
 from .audit import audit
 from .demo import run
-from .ledger import SYSTEMS, connect, decision, initialize, query, read_request, submit
+from .ledger import SCHEMA_VERSION, SYSTEMS, connect, decision, initialize, query, read_request, submit
 from .model import dumps
 
 
@@ -40,7 +40,7 @@ def main(argv=None):
             with closing(connect(args.db)) as db:
                 if args.system == 'init':
                     initialize(db)
-                    result = decision('OK', schema_version=1)
+                    result = decision('OK', schema_version=SCHEMA_VERSION)
                 elif args.system == 'audit':
                     result = audit(db)
                 elif args.verb == 'query':
