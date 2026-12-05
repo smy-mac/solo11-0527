@@ -77,7 +77,8 @@ rm -r "$scratch"
 | 入口 | 操作 | `data` 与状态 |
 |---|---|---|
 | register | `configure`（事实） | `sections`（至少三个不重名的有序段）、`gap_limit`。 |
-| execute | `vehicle`（事实） | `id`, `trip`（从 1 起）、`section`, `direction`（`forward/reverse`）、`action`（`enter/clear`）。状态 `section`、`transition`、`clear` 分别对应段内、过渡、整车离桥。 |
+| execute | `load_limit` | `limit`（正数 kN）。启用或调整临时限载通行，签发时桥面必须已确认空场。 |
+| execute | `vehicle`（事实） | `id`, `trip`（从 1 起）、`section`, `direction`（`forward/reverse`）、`action`（`enter/clear`）。状态 `section`、`transition`、`clear` 分别对应段内、过渡、整车离桥。限载账上首次进桥另需 `loads`（该趟逐段 kN 清单）。 |
 | execute | `pedestrian`（事实） | `id`, `visit`（从 1 起）、`action`（`enter/clear`）。 |
 | execute | `exceptional_vehicle`（事实） | 车辆实作字段加 `reason`，`action=enter`。登记越界进入并封控。 |
 | execute | `seal` | 空对象。立即封控，产生未落位侧的待办和新栏杆周期。 |
@@ -91,3 +92,11 @@ rm -r "$scratch"
 | execute | `inventory`（事实） | `vehicles`, `pedestrians`（完整在桥清单），有矛盾时用 `positions` 对象见证相关车辆最后实段。 |
 
 道路代次和栏杆周期见 `road_control/bridge`。常见拒绝为 `VEHICLE_SEQUENCE`、`SECTION_OCCUPIED`、`ROAD_CLOSED`、`ROAD_OCCUPIED_OR_UNKNOWN`、`PINS_NOT_IN`、`PINS_NOT_OUT`、`GAP_UNPROVEN`、`ROAD_TASK_PENDING` 和 `STALE_BARRIER_CYCLE`。`VERSION_CONFLICT`、`TIME_REGRESSION`、`REQUEST_CONFLICT`、`FACT_CONFLICT`、`RECEIPT_REUSED` 为共用并发、时序和去重结果。
+
+#### 临时限载通行
+
+`load_limit` 启用后（未启用的账照旧办理），一次通行以车号和趟次识别，首次进桥的回执必须携带该趟逐段荷载清单 `loads`：每段一个精确 kN 值，表示该车在该段对同一受限构件的荷载贡献，同一核算口径。在桥车辆按当前段留额，非尾段清离后的段间过渡继续按上一段留额，直到下一段进段实报成立才改用新段数值；尾段清离才释放该趟额度。各在桥车贡献相加不得超过限额，恰好相等可以通行。
+
+首次进桥先核定：该步完成后，桥上全队能按前后次序依次驶完（每车从实位逐段开到尾段清离，逐步合计均不超限），否则 `LOAD_LIMIT_EXCEEDED`。签发即排定退桥次序：此后换段进段须等所有前车整车离桥（`LOAD_EXIT_ORDER`），清段实报不受此限，封路也不影响在桥车辆使用原有退桥入口。本次只办单向车队，方向不一致为 `LOAD_CONVOY_DIRECTION`。清单缺失为 `LOAD_MANIFEST_REQUIRED`；清单与车号趟次绑定，后续回执（含换段、清段）再带 `loads` 时须与绑定一致，否则 `LOAD_MANIFEST_CONFLICT`，旧趟重送由事实去重裁定，不能给新趟增减荷载。限载核定中推演出的驶离只是核定依据，不变成清桥实绩。
+
+接班查询与报送复核同口径：在桥车辆行上给出 `load_reserved`（当前占额）、`load_remaining`（尚待执行的换段及其荷载）、`load_exit_blocked_by`（排定须先走的前车），`road_control/bridge` 上给出 `load_total` 和 `load_queue`（排定的退桥次序）；已报成的清段以 `transition` 实绩与占额体现。

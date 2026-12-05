@@ -1,6 +1,8 @@
 """Road-side commands and actual section, barrier and deck observations."""
+from fractions import Fraction
+
 from . import handover as h
-from .model import SIDES, choice, exact, fraction, integer, need, quantity, text
+from .model import SIDES, Denied, choice, exact, fraction, integer, need, quantity, text
 
 
 def configure(s, d):
@@ -108,24 +110,95 @@ def entering(s):
         need(receipt and abs(fraction(receipt['gap'])) <= fraction(r['gap_limit']), 'GAP_UNPROVEN', side=side)
 
 
+def load_limit(s, d):
+    limit = exact(quantity(d['limit'], positive=True))
+    need(h.road_empty(s), 'ROAD_OCCUPIED_OR_UNKNOWN')
+    s.put('road_control', load_limit=limit)
+
+
+def path_for(s, direction):
+    rows = sorted(s.all('road_sections'), key=lambda row: row['ordinal'], reverse=direction == 'reverse')
+    return [row['id'] for row in rows]
+
+
+def position_key(v):
+    # Transition at an index stands beyond a section at the same index; earlier report leads a tie.
+    status = v.get('prior_status', 'section') if v['status'] == 'unknown' else v['status']
+    return (v['index'], status == 'transition', -v.get('seq', 0))
+
+
+def manifest(d, path):
+    raw = d.get('loads')
+    need(raw is not None, 'LOAD_MANIFEST_REQUIRED')
+    if not isinstance(raw, dict) or set(raw) != set(path):
+        raise ValueError('loads must name every section exactly once')
+    return {key: exact(quantity(raw[key])) for key in path}
+
+
+def restated(d, path):
+    return manifest(d, path) if 'loads' in d else None
+
+
+def exit_failure(s, path, limit, extra):
+    """First overload while the queued convoy files off in order, or None."""
+    queue = []
+    for v in h.vehicles(s):
+        if not v.get('loads') or v['status'] == 'unknown' or v['direction'] != extra['direction']:
+            return 'LOAD_EXIT_UNPROVEN', {'vehicle': v['id']}
+        queue.append(v)
+    queue.append(extra)
+    total = sum((fraction(v['loads'][v['section']]) for v in queue), Fraction(0))
+    if total > limit:
+        return 'LOAD_LIMIT_EXCEEDED', {'total': exact(total), 'limit': exact(limit)}
+    for v in sorted(queue, key=position_key, reverse=True):
+        loads = v['loads']
+        for target in range(v['index'] + 1, len(path)):
+            total += fraction(loads[path[target]]) - fraction(loads[path[target - 1]])
+            if total > limit:
+                return 'LOAD_LIMIT_EXCEEDED', {'vehicle': v['id'], 'section': path[target],
+                                               'total': exact(total), 'limit': exact(limit)}
+        total -= fraction(loads[path[-1]])
+    return None
+
+
 def vehicle(s, d, exceptional=False):
     key, section = text(d['id']), text(d['section'])
     trip = integer(d['trip'], 1)
     action = choice(d['action'], ('enter', 'clear'))
     direction = choice(d['direction'], ('forward', 'reverse'))
-    sections = sorted(s.all('road_sections'), key=lambda row: row['ordinal'], reverse=direction == 'reverse')
-    path = [row['id'] for row in sections]
+    path = path_for(s, direction)
     need(section in path, 'UNKNOWN_SECTION')
     v = s.get('vehicle_occupancies', key)
     index = path.index(section)
+    limit = s.get('road_control').get('load_limit')
+    loads = None
     if action == 'enter':
         if not v or v['status'] == 'clear':
             need(trip == v.get('trip', 0) + 1 and (index == 0 or exceptional), 'VEHICLE_SEQUENCE')
             if not exceptional:
                 entering(s)
+            if limit is not None:
+                need(exceptional or all(x['direction'] == direction for x in h.vehicles(s)),
+                     'LOAD_CONVOY_DIRECTION', direction=direction)
+                loads = manifest(d, path)
+                if not exceptional:
+                    failure = exit_failure(s, path, fraction(limit),
+                                           {'id': key, 'index': index, 'status': 'section',
+                                            'section': section, 'direction': direction,
+                                            'loads': loads, 'seq': s.seq})
+                    if failure:
+                        code, details = failure
+                        raise Denied(code, **details)
         else:
             need(v['status'] == 'transition' and v['index'] + 1 == index and
                  (v['trip'], v['direction']) == (trip, direction), 'VEHICLE_SEQUENCE')
+            if limit is not None and not exceptional:
+                need(restated(d, path) in (None, v.get('loads')), 'LOAD_MANIFEST_CONFLICT',
+                     id=key, trip=trip)
+                ahead = sorted((x for x in h.vehicles(s)
+                                if x['id'] != key and position_key(x) > position_key(v)),
+                               key=position_key, reverse=True)
+                need(not ahead, 'LOAD_EXIT_ORDER', waiting=key, ahead=[x['id'] for x in ahead])
         need(not any(x['status'] in ('section', 'unknown') and x['section'] == section for x in h.vehicles(s)),
              'SECTION_OCCUPIED')
         status = 'section'
@@ -134,12 +207,18 @@ def vehicle(s, d, exceptional=False):
             raise ValueError('exceptional entry must enter')
         need(v.get('status') in ('section', 'unknown') and
              (v['trip'], v['direction'], v['section']) == (trip, direction, section), 'VEHICLE_SEQUENCE')
+        if limit is not None:
+            need(restated(d, path) in (None, v.get('loads')), 'LOAD_MANIFEST_CONFLICT',
+                 id=key, trip=trip)
         status = 'clear' if index == len(path) - 1 else 'transition'
     violation = v.get('violation') if v.get('trip') == trip else None
     if exceptional:
         violation = s.put('incidents', f'road:{s.seq}', object=key, reason=text(d['reason']))['id']
-    s.put('vehicle_occupancies', key, trip=trip, direction=direction, section=section,
-          index=index, status=status, violation=violation)
+    update = dict(trip=trip, direction=direction, section=section,
+                  index=index, status=status, violation=violation)
+    if loads is not None:
+        update['loads'] = loads
+    s.put('vehicle_occupancies', key, **update)
     r = s.get('road_control')
     if exceptional:
         s.put('road_control', isolated=True, sealed=True, opening_authorized=False, raise_tasks=[])
@@ -181,9 +260,35 @@ def inventory(s, d):
     s.put('road_control', isolated=any(v.get('violation') for v in active), road_conflict=False, road_empty=True)
 
 
+def load_view(s, v, queue):
+    path = path_for(s, v['direction'])
+    ahead = [x for x in queue if position_key(x) > position_key(v)]
+    return {'load_reserved': v['loads'][v['section']],
+            'load_remaining': [{'section': key, 'load': v['loads'][key]}
+                               for key in path[v['index'] + 1:]],
+            'load_exit_blocked_by': ahead[-1]['id'] if ahead else None}
+
+
+def enrich(s, objects):
+    """Derived load-limit view for handover queries; stored rows stay untouched."""
+    if s.get('road_control').get('load_limit') is None:
+        return
+    queue = sorted((v for v in h.vehicles(s) if v.get('loads')), key=position_key, reverse=True)
+    views = {v['id']: load_view(s, v, queue) for v in queue}
+    total = sum((fraction(v['loads'][v['section']]) for v in queue), Fraction(0))
+    for label, row in list(objects.items()):
+        table, _, key = label.partition('/')
+        if table == 'vehicle_occupancies' and row.get('id') in views:
+            objects[label] = dict(row, **views[row['id']])
+        elif table == 'road_control':
+            objects[label] = dict(row, load_total=exact(total),
+                                  load_queue=[v['id'] for v in queue])
+
+
 REGISTER = {'configure': configure}
 EXECUTE = {'seal': seal, 'barrier': barrier, 'exceptional_barrier': lambda s, d: barrier(s, d, True),
            'unlock': unlock, 'pin': pin, 'gap': gap, 'authorize': authorize, 'raise': raise_barriers,
+           'load_limit': load_limit,
            'vehicle': vehicle, 'exceptional_vehicle': lambda s, d: vehicle(s, d, True),
            'pedestrian': pedestrian, 'conflict': conflict, 'inventory': inventory}
 FACTS = {'barrier', 'exceptional_barrier', 'pin', 'gap', 'vehicle', 'exceptional_vehicle',
